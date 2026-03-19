@@ -1,0 +1,110 @@
+(*
+	Basic K4 to access SBRC House Model components
+	using a 2-SLOT "A" Model Test EDDIE with a 5PWR power
+	control probe module and a type 4 Analog Probe with
+	four TMP37 PEA modules attached.
+
+	This code includes all the I/O drive word definitions 
+	and is thus more elaborate than most K4 applications
+	that will follow where these definitions will be "included"
+	from remote sources and the user will not need to see them
+
+	This code is presented "as-is" with no warranties of any kind.
+	It may be freely re-used with Attribution to "Bored Owl Pty Ltd"
+
+	Author: Jonathan Masters February 2026
+*)
+(* Print a float from tos, 4 places *)
+: f4 4 .f ;
+(* Tab columns on the display *)
+: tab 9 emit ;
+(* Get and print a temperature: x gett - x is 0..3 for channel *)
+: gett 0x22 swap 0x2000000 + 4 iicw drop 150 delay 0x22 4 iicr fetch 1 itof dup f4 ;
+(* As above without printing, result is on stack *)
+: gettq 0x22 swap 0x2000000 + 4 iicw drop 150 delay 0x22 4 iicr fetch 1 itof ;
+
+(* Telemetry *)
+(* Send a telemetry "marker" - used to trigger recording to file *)
+: mark 1 0 0 signal ;
+
+(* Get and send temperatures *)
+variable T
+(* ch sendT - given channel ch (0..3) get temperature into variable
+    T as an integer in tenths of degree C. Then send T as an integer
+    signal such that ch 0..4 is signal 2..5 *)
+: sendT dup gettq 1 ftoi T store 2 + 4 T signal 50 delay ;
+(* Use sendT for each channel, then send telemetry marker *)
+: send4TM 0 sendT 1 sendT 2 sendT 3 sendT mark ;
+
+(* float floor/ceil functions.  *)
+(* clamp <0 to 0 *)
+: fpfloor dup 0.0 f< if drop 0.0 then ;
+(* clamp >99.9999 to 99.9999 *)
+: fpceil dup 99.9999 f> if drop 99.9999 then ;
+(* keep a floating point number inside 0..99.9999% range *)
+: fprange fpfloor fpceil ;
+(* convert 0.99.9999% to 0..9999 (integer) for PWM channels *)
+: pwmrange fprange 100.0 f* 0 ftoi ;
+
+(* SPI Output driver *)
+variable 7segment (* the code driving the EDDIE 7 segment status display *)
+variable spibyte  (* the current bits sent to outputs 1..8 *)
+: setbit 1 swap <<n spibyte fetch or spibyte store ;
+: clrbit 1 swap <<n ~ spibyte fetch and spibyte store ;
+(* sends spibyte and 7segment values to the CPU SPI port *)
+: sendspi spibyte fetch 16 <<n 0x8000 or 7segment fetch or spi ;
+(* initial values *)
+0x3e 7segment store (* 0x3e is 'E' for EDDIE on display *)
+0 spibyte store     (* 0 is all outputs off *)
+sendspi
+
+(* Digital outputs using SPI *)
+: houselights if 1 setbit else 1 clrbit then sendspi ;
+                             (* true/false turns lights on/off *)
+: cooling 7 clrbit sendspi ; (* sets the peltier to cool the house *)
+: heating 7 setbit sendspi ; (* sets the peltier to heat the house *)
+
+(* PWM output driver on probe5 PWM *)
+(* v ch setp - given ch (0..3 => SV1-SV4), set PWM to v. v ranges from 0..8000 *)
+: setp 24 <<n or 0x28 swap 4 iicw drop ;
+(* obvious way to drive each sv output *)
+: sv0 0 setp ;
+: sv1 1 setp ;
+: sv2 2 setp ;
+: sv3 3 setp ;
+
+(* PWM controlled devices by name. These words take a percentage "on" as a
+   floating point number and output to the PWM drive *)
+: lamp pwmrange sv1 ;
+: floorheat pwmrange sv2 ;
+: fansoff 0 sv3 ;     (* turns a/c fans off *)
+: fanson 10000 sv3 ;  (* turns a/c fans on *)
+
+(* Interlock A/C fans so that any power >0.0% turns fans on *)
+: checkfans dup 0.0 f> if fanson else fansoff then ;
+
+(* airpower sets aircon power and interlocks fans *)
+: airpower pwmrange checkfans sv0 ;
+
+variable speed
+500 speed store
+
+(* To simulate a day (midnight to midnight) as 180 steps at "speed" milliseconds
+   per step. Uses -cos function to simulate brightness between steps 45 and 135.
+   From steps 105 to 150, the houselights will turn on *)
+: d_to_r 0 itof 0.0174533 f* ;
+: home dup 105 > swap 150 < and houselights ;
+: daylight 2 * d_to_r fcos 0.0 swap f- dup 0.0 f< if drop 0.0 then 100.0 f* ;
+(* run "daysim" from the console at your leisure *)
+: daysim 180 0 do I home I dup .r daylight lamp speed fetch delay loop ;
+(* lights off, a/c off *)
+: midnight 0 lamp false houselights 0 airpower fansoff ;
+
+(* start with house cool, lights on, sun off, A/C fans on *)
+cooling
+true houselights
+fanson
+
+(* -- acquisition loop *)
+: acquire begin send4TM 2500 delay false until ;
+
